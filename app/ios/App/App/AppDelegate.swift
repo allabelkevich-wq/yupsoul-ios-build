@@ -47,8 +47,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
-        // Called when the app was launched with a url. Feel free to add additional processing here,
-        // but if you want the App API to support tracking app url opens, make sure to keep this call
+        // Ссылки yupsoul://… (событие App Store, 1.0.2): отдаём вебу через DeepLinkPlugin.
+        if url.scheme?.lowercased() == "yupsoul" {
+            DeepLinkPlugin.receive(url.absoluteString)
+            return true
+        }
         return ApplicationDelegateProxy.shared.application(app, open: url, options: options)
     }
 
@@ -167,6 +170,38 @@ class ViewController: CAPBridgeViewController {
         bridge?.registerPluginInstance(SystemVolumePlugin())
         bridge?.registerPluginInstance(AppReviewPlugin())
         bridge?.registerPluginInstance(AudioSessionModePlugin())
+        bridge?.registerPluginInstance(DeepLinkPlugin.shared)
+    }
+}
+
+// Ссылки yupsoul://… (версия 1.0.2, 04.12.2026) — их требует событие App Store.
+// На холодном старте ссылка приходит раньше, чем загрузится веб: держим её, веб забирает getPending().
+// Если веб уже работает — шлём событие 'open'.
+public class DeepLinkPlugin: CAPPlugin, CAPBridgedPlugin {
+    public static let shared = DeepLinkPlugin()
+    public let identifier = "DeepLinkPlugin"
+    public let jsName = "DeepLink"
+    public let pluginMethods: [CAPPluginMethod] = [
+        CAPPluginMethod(name: "getPending", returnType: CAPPluginReturnPromise)
+    ]
+    private var pending: String?
+
+    static func receive(_ url: String) {
+        DispatchQueue.main.async {
+            if shared.hasListeners("open") {
+                shared.notifyListeners("open", data: ["url": url])
+            } else {
+                shared.pending = url
+            }
+        }
+    }
+
+    @objc func getPending(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            let url = self.pending
+            self.pending = nil
+            call.resolve(url != nil ? ["url": url!] : [:])
+        }
     }
 }
 

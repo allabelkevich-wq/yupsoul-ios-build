@@ -54989,6 +54989,35 @@ body:not(.theme-light) #plansPage .b-top{color:#f7cf7a !important} /* тёмна
           try { localStorage.setItem(key, String(now)); } catch (_) {}
           AppReview.request().catch(function() {});
         };
+        /* Ссылки yupsoul://… (версия 1.0.2, 04.12.2026): их требует событие App Store «Песня в подарок
+           к Новому году». yupsoul://gift → форма «песня близкому» (тот же путь, что кнопка на главной).
+           Ссылку держит натив (DeepLinkPlugin, AppDelegate.swift) до готовности веба; до входа ждём вход. */
+        (function() {
+          var DeepLink = plugin('DeepLink');
+          if (!DeepLink) return;
+          var ACTIONS = { gift: 'gift_song', song: 'gift_song' };
+          var pending = null, timer = null;
+          function ready() {
+            var login = document.getElementById('webLoginScreen');
+            var loginShown = login && getComputedStyle(login).display !== 'none';
+            return typeof window.hasAuth === 'function' && window.hasAuth() && !loginShown && typeof window.handleQuickAction === 'function';
+          }
+          function tryRun() {
+            if (!pending) return;
+            if (!ready()) { if (!timer) timer = setInterval(tryRun, 700); return; }
+            clearInterval(timer); timer = null;
+            var action = pending; pending = null;
+            window.handleQuickAction(action);
+          }
+          function take(url) {
+            var m = /^yupsoul:\/\/([a-z-]+)/i.exec(String(url || ''));
+            var action = m && ACTIONS[m[1].toLowerCase()];
+            if (!action) return;
+            pending = action; tryRun();
+          }
+          try { DeepLink.addListener('open', function(d) { take(d && d.url); }); } catch (_) {}
+          DeepLink.getPending().then(function(d) { take(d && d.url); }).catch(function() {});
+        })();
         /* Вход Apple живёт в @capgo/capacitor-social-login, а не в
            @capacitor-community/apple-sign-in: у последнего манифест требует
            capacitor-swift-pm 7.x, а RevenueCat — 8.x, и сборка падала на
@@ -55242,6 +55271,10 @@ body:not(.theme-light) #plansPage .b-top{color:#f7cf7a !important} /* тёмна
           try {
             await Purchases.configure({ apiKey: key });
             _rcReady = true;
+            // Apple Ads: метка AdServices → RevenueCat видит, с какой рекламы пришла покупка (без ATT)
+            if (window._nativePlatform !== 'android') {
+              try { await Purchases.enableAdServicesAttributionTokenCollection(); } catch (e) { console.warn('[native] AdServices', e); }
+            }
           } catch (e) {
             console.warn('[native] RevenueCat configure не удался', e);
           }
