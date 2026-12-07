@@ -1,0 +1,175 @@
+# Проверка обучения (тура) и ссылки yupsoul://gift на симуляторе iPhone — 07.12.2026.
+# Два тестовых аккаунта на сервере вне России (9500099001 / 9500099002), ключи входа — в секретах SIM_TOKEN_A/B.
+# В собранный index.html на время прогона вставляется пробник: подкладывает вход, сам жмёт кнопки тура
+# в темпе человека (раз в 2,5 с) и пишет посекундный журнал положения окон. Подписанная сборка его не получает.
+# Наружу (artifact) уходят только видео и журналы — сам .app с ключом не выгружается.
+name: iOS tour check
+
+on:
+  workflow_dispatch:
+
+env:
+  BUNDLE_ID: com.yupsoul.app
+  SCHEME: App
+
+jobs:
+  sim:
+    name: Обучение и ссылка на симуляторе
+    runs-on: macos-26
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Собрать app/www
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          npm run build:index:check
+          node scripts/build-app-www.mjs
+          node scripts/inject-rc-key.mjs
+
+      - name: Вставить пробник (только этот прогон)
+        run: |
+          cat > "$RUNNER_TEMP/probe.js" <<'EOF'
+          (function () {
+            try {
+              var x = new XMLHttpRequest();
+              x.open('GET', 'http://127.0.0.1:8099/cfg?' + Date.now(), false); x.send();
+              var cfg = JSON.parse(x.responseText || '{}');
+              if (cfg.uid && localStorage.getItem('yupsoul_user_id') !== String(cfg.uid)) {
+                localStorage.clear(); try { sessionStorage.clear(); } catch (e) {}
+                localStorage.setItem('google_jwt', cfg.token);
+                localStorage.setItem('google_user', JSON.stringify({ sub: String(cfg.uid), email: '', name: 'Apple ID', provider: 'apple' }));
+                localStorage.setItem('yupsoul_user_id', String(cfg.uid));
+                localStorage.setItem('ys_store_region', 'intl');
+              }
+            } catch (e) {}
+            var t0 = Date.now(), buf = [], last = '';
+            function ts() { return ((Date.now() - t0) / 1000).toFixed(1); }
+            function vis(id) { var e = document.getElementById(id); if (!e) return 0; var cs = getComputedStyle(e); return (cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0') ? 1 : 0; }
+            function r(id) { var el = document.getElementById(id); if (!el) return '-'; var b = el.getBoundingClientRect(); return Math.round(b.top) + '/' + Math.round(b.height); }
+            function sample() {
+              if (!document.body) return;
+              var pg = (document.querySelector('.page.active') || {}).id || '-';
+              var s = 'pg=' + pg + ' login=' + vis('webLoginScreen') + ' ob=' + vis('onboardingPage') +
+                ' W=' + vis('tourWelcome') + ' O=' + vis('tourOverlay') + ' Ret=' + vis('tourRetain') + ' Rw=' + vis('tourReward') +
+                ' tt=' + (vis('tourOverlay') ? r('tourTooltip') : '-') + ' sp=' + (vis('tourOverlay') ? r('tourSpotlight') : '-') +
+                ' startBtn=' + r('startBtn') + ' cnt=' + ((document.getElementById('tourCounter') || {}).textContent || '') +
+                ' scroll=' + Math.round((document.scrollingElement || {}).scrollTop || 0);
+              if (s !== last) { buf.push(ts() + ' ' + s); last = s; }
+            }
+            ['warn', 'error'].forEach(function (k) { var o = console[k]; console[k] = function () { try { buf.push(ts() + ' ' + k.toUpperCase() + ' ' + Array.prototype.map.call(arguments, String).join(' ').slice(0, 200)); } catch (e) {} return o.apply(console, arguments); }; });
+            window.addEventListener('error', function (e) { buf.push(ts() + ' JSERR ' + e.message); });
+            setInterval(sample, 100);
+            setInterval(function () { if (!buf.length) return; var b = buf.splice(0); fetch('http://127.0.0.1:8099/log', { method: 'POST', body: b.join('\n') }).catch(function () {}); }, 700);
+            var DRV = ['#obNext', '#tourWelcomeStart', '#tourNextBtn', '#tourRewardClose', '#nativeAiConsentAgree'];
+            setInterval(function () {
+              for (var i = 0; i < DRV.length; i++) {
+                var e = document.querySelector(DRV[i]);
+                if (e && e.offsetParent !== null && !e.disabled) { buf.push(ts() + ' CLICK ' + DRV[i]); e.click(); return; }
+              }
+            }, 2500);
+          })();
+          EOF
+          node -e '
+            const fs=require("fs"); const f="app/www/index.html"; let h=fs.readFileSync(f,"utf8");
+            const p="<script>"+fs.readFileSync(process.env.RUNNER_TEMP+"/probe.js","utf8")+"</script>";
+            h=h.replace(/<head[^>]*>/, m=>m+p); fs.writeFileSync(f,h); console.log("probe injected");'
+
+      - name: Зависимости и Capacitor sync
+        working-directory: app
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund
+          npx cap sync ios
+
+      - name: Разрешить локальные http-запросы пробника
+        run: |
+          P=app/ios/App/App/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$P" || true
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$P" || true
+
+      - name: Разрешить пакеты Swift
+        working-directory: app/ios/App/CapApp-SPM
+        run: |
+          for i in 1 2 3; do swift package resolve && break; sleep 40; done
+          swift package resolve
+
+      - name: Компиляция под симулятор
+        working-directory: app/ios/App
+        run: |
+          set -o pipefail
+          xcodebuild -project App.xcodeproj -scheme "$SCHEME" -configuration Debug -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build 2>&1 | tail -30
+
+      - name: Прогон
+        timeout-minutes: 25
+        env:
+          TA: ${{ secrets.SIM_TOKEN_A }}
+          TB: ${{ secrets.SIM_TOKEN_B }}
+        run: |
+          OUT="$RUNNER_TEMP/out"; mkdir -p "$OUT" "$RUNNER_TEMP/sig"
+          APP_PATH="$GITHUB_WORKSPACE/app/ios/App/build/Build/Products/Debug-iphonesimulator/App.app"
+          UDID=""
+          for n in "iPhone 17" "iPhone 17 Pro" "iPhone 16 Pro" "iPhone 16"; do
+            L=$(xcrun simctl list devices available | grep -E "^\s+$n \(" | head -1 || true)
+            if [ -n "$L" ]; then UDID=$(echo "$L" | grep -oE '[0-9A-F-]{36}'); echo "$n $UDID" > "$OUT/device.txt"; break; fi
+          done
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" "$APP_PATH"
+          cat > "$RUNNER_TEMP/sig.py" <<'PY'
+          import http.server, sys
+          D = sys.argv[1]
+          class H(http.server.BaseHTTPRequestHandler):
+              def _ok(self, body=b'ok', ct='text/plain'):
+                  self.send_response(200); self.send_header('Access-Control-Allow-Origin', '*')
+                  self.send_header('Content-Type', ct); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+              def do_GET(self):
+                  if self.path.startswith('/cfg'): self._ok(open(D + '/cfg.json', 'rb').read(), 'application/json')
+                  else: self._ok()
+              def do_POST(self):
+                  n = int(self.headers.get('Content-Length') or 0); data = self.rfile.read(n).decode('utf8', 'replace')
+                  run = open(D + '/run').read().strip()
+                  with open(D + '/log-' + run + '.txt', 'a') as f: f.write(data + '\n')
+                  self._ok()
+              def do_OPTIONS(self):
+                  self.send_response(204); self.send_header('Access-Control-Allow-Origin', '*'); self.send_header('Access-Control-Allow-Headers', '*'); self.end_headers()
+              def log_message(self, *a): pass
+          http.server.ThreadingHTTPServer(('127.0.0.1', 8099), H).serve_forever()
+          PY
+          python3 "$RUNNER_TEMP/sig.py" "$RUNNER_TEMP/sig" &
+          sleep 1
+          cfg() { python3 -c 'import json,sys;print(json.dumps({"uid":int(sys.argv[1]),"token":sys.argv[2]}))' "$1" "$2" > "$RUNNER_TEMP/sig/cfg.json"; echo "$3" > "$RUNNER_TEMP/sig/run"; }
+          rec() { xcrun simctl io "$UDID" recordVideo --codec h264 --force "$OUT/$1.mp4" > /dev/null 2>&1 & echo $! > "$RUNNER_TEMP/rec.pid"; sleep 2; }
+          stoprec() { kill -INT $(cat "$RUNNER_TEMP/rec.pid") 2>/dev/null || true; sleep 4; }
+          mark() { echo "=== $(date +%H:%M:%S) $1 ===" >> "$RUNNER_TEMP/sig/log-$(cat $RUNNER_TEMP/sig/run).txt"; }
+
+          # A: обычный первый вход — обучение целиком
+          cfg 9500099001 "$TA" A; rec A
+          mark "launch"; xcrun simctl launch "$UDID" "$BUNDLE_ID" > /dev/null
+          sleep 80
+          stoprec; xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true; sleep 2
+
+          # B: первый вход по ссылке подарка (холодный старт), потом ссылка в уже открытое приложение
+          cfg 9500099002 "$TB" B; rec B
+          mark "openurl cold"; xcrun simctl openurl "$UDID" "yupsoul://gift"
+          sleep 75
+          mark "home + openurl warm"; xcrun simctl openurl "$UDID" "yupsoul://gift"
+          sleep 20
+          stoprec; xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true
+          cp "$RUNNER_TEMP"/sig/log-*.txt "$OUT/" || true
+          ls -la "$OUT"
+          echo "===== A ====="; cat "$OUT/log-A.txt" | head -300 || true
+          echo "===== B ====="; cat "$OUT/log-B.txt" | head -300 || true
+
+      - name: Выгрузить видео и журналы
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tour-check
+          path: ${{ runner.temp }}/out
+          retention-days: 3
